@@ -1,0 +1,6 @@
+{
+  "name": "حاسبة الرواتب العراقية | Iraqi Payroll & Google Sheets",
+  "description": "نظام شامل لحساب رواتب الموظفين بالدينار العراقي وفق سلم الدرجات الوظيفية، المخصصات والاستقطاعات والتقاعد والضريبة، مع التصدير والمزامنة المباشرة مع Google Sheets وتوليد قسائم الراتب.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
