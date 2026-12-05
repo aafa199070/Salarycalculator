@@ -11,7 +11,11 @@ import {
   Users,
 } from 'lucide-react';
 import { EmployeeSalaryInput } from '../types/salary';
-import { calculateEmployeeSalary, formatArabicMonthsLabel } from '../utils/salary';
+import {
+  calculateEmployeeSalary,
+  formatArabicMonthsLabel,
+  formatISODateDDMMYYYY,
+} from '../utils/salary';
 
 interface AppSettingsModalProps {
   isOpen: boolean;
@@ -286,13 +290,14 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({
                             <span>
                               العلاوة:{' '}
                               <strong
-                                className={
+                                className={`font-mono ${
                                   cp.nextIncrement.isAlert
                                     ? 'text-red-700 dark:text-red-400'
                                     : 'text-slate-700 dark:text-slate-300'
-                                }
+                                }`}
+                                dir="ltr"
                               >
-                                {cp.nextIncrement.statusLabel}
+                                {formatISODateDDMMYYYY(cp.nextIncrement.dueDate)}
                               </strong>
                             </span>
                           </span>
@@ -300,13 +305,14 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({
                           <span>
                             الترفيع:{' '}
                             <strong
-                              className={
+                              className={`font-mono ${
                                 cp.nextPromotion.isAlert
                                   ? 'text-red-700 dark:text-red-400'
                                   : 'text-slate-700 dark:text-slate-300'
-                              }
+                              }`}
+                              dir="ltr"
                             >
-                              {cp.nextPromotion.statusLabel}
+                              {formatISODateDDMMYYYY(cp.nextPromotion.dueDate)}
                             </strong>
                           </span>
                         </div>

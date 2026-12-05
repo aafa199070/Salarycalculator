@@ -99,6 +99,11 @@ export interface EmployeeSalaryInput {
   addedServiceType?: string;     // نوع الخدمة المضافة (خدمة عقدية، أجر يومي، إلخ)
   customAlertMonths?: number;    // مدة التنبيه المسبق المخصصة بالأشهر لهذا الموظف (اختياري)
 
+  // Contact & Automated Notifications for Concerned Person (تواصل الشخص المعني للإرسال التلقائي)
+  email?: string;
+  whatsappNumber?: string;
+  autoNotifyEnabled?: boolean;
+
   notes?: string;
   monthYear?: string; // e.g. "2026-11"
 }

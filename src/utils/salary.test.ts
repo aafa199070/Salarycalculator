@@ -10,6 +10,7 @@ import {
   addMonthsToISODate,
   addDaysToISODate,
   formatArabicServiceDuration,
+  formatISODateDDMMYYYY,
   calculateCareerProgression,
   resolveAutomaticCareerAdvancement,
   applyAutoAdvancementToEmployee,
@@ -26,11 +27,18 @@ import {
   getSummaryDeductionTooltip,
 } from './deductionTooltips';
 import {
+  buildEmployeeCareerAlertKey,
+  buildEmployeeCareerWhatsAppMessage,
+  buildEmployeeMonthlyKey,
+  buildEmployeeMonthlyWhatsAppMessage,
   buildWhatsAppDeepLink,
   buildWhatsAppPayrollMessage,
+  evaluatePendingAutoDispatches,
   filterAdvanceCareerAlerts,
   isMonthlyAutoSummaryDue,
+  isMonthlyScheduleDayReached,
   isValidEmailAddress,
+  isValidWebhookUrl,
   normalizeWhatsAppNumber,
 } from './deliveryAlerts';
 import { DEFAULT_DELIVERY_PREFERENCES } from '../types/delivery';
@@ -838,7 +846,121 @@ test('Automatic career advancement updates grade, stage, base salary, allowances
   assert.equal(committed.stage, 1);
   assert.equal(committed.lastPromotionDate, '2026-11-01');
   assert.equal(committed.lastIncrementDate, '2026-11-01');
+
+  // 6) DD/MM/YYYY display formatting
+  assert.equal(formatISODateDDMMYYYY('2027-10-15'), '15/10/2027');
+  assert.equal(formatISODateDDMMYYYY('2027-02-01'), '01/02/2027');
+  assert.equal(formatISODateDDMMYYYY(null), '—');
 });
+
+test('Automated dispatch planner targets concerned employees & admin with channel deduplication', () => {
+  const empDueSoon: EmployeeSalaryInput = {
+    id: 'emp-auto-1',
+    name: 'زهراء محمد علي',
+    department: 'الموارد البشرية',
+    jobTitle: 'ملاحظ',
+    employmentType: 'government',
+    grade: 7,
+    stage: 2,
+    educationDegree: 'bachelor',
+    maritalStatus: 'single',
+    childrenCount: 0,
+    transportAllowance: 30000,
+    otherAllowances: 0,
+    retirementRate: 10,
+    loansAndInstallments: 0,
+    absenceDays: 0,
+    punishmentDeductions: 0,
+    syndicateOrClubDeductions: 0,
+    otherDeductions: 0,
+    lastIncrementDate: '2026-01-15', // next increment 2027-01-15 (within 2m from 2026-11-28)
+    lastPromotionDate: '2025-01-15',
+    email: 'zahraa@example.com',
+    whatsappNumber: '07701234567',
+    autoNotifyEnabled: true,
+  };
+
+  const empOptedOut: EmployeeSalaryInput = {
+    ...empDueSoon,
+    id: 'emp-auto-optout',
+    name: 'موظف معطل الإرسال',
+    email: 'optout@example.com',
+    whatsappNumber: '07801234567',
+    autoNotifyEnabled: false,
+  };
+
+  const b1 = calculateEmployeeSalary(empDueSoon, '2026-11-28', 3);
+  const b2 = calculateEmployeeSalary(empOptedOut, '2026-11-28', 3);
+
+  assert.equal(isValidWebhookUrl('https://hook.eu1.make.com/abc'), true);
+  assert.equal(isValidWebhookUrl('ftp://bad.example.com'), false);
+  assert.equal(isMonthlyScheduleDayReached(25, '2026-11', '2026-11-26'), true);
+  assert.equal(isMonthlyScheduleDayReached(25, '2026-11', '2026-11-20'), false);
+
+  const prefs = {
+    ...DEFAULT_DELIVERY_PREFERENCES,
+    autoDispatchAuthorized: true,
+    emailEnabled: true,
+    recipientEmail: 'hr@example.com',
+    monthlySendDay: 25,
+    webhookEnabled: true,
+    webhookUrl: 'https://hook.eu1.make.com/payroll',
+  };
+
+  const plan = evaluatePendingAutoDispatches({
+    prefs,
+    breakdowns: [b1, b2],
+    selectedMonth: '2026-11',
+    referenceIsoDate: '2026-11-28',
+  });
+
+  assert.equal(plan.isMonthlyDayReached, true);
+  assert.equal(plan.adminMonthlyEmailDue, true);
+  assert.equal(plan.adminMonthlyWebhookDue, true);
+  assert.equal(plan.employeeMonthlyEmailsDue.length, 1);
+  assert.equal(plan.employeeMonthlyEmailsDue[0].id, 'emp-auto-1');
+  assert.equal(plan.employeeMonthlyWebhooksDue.length, 1);
+  assert.equal(plan.employeeCareerAlertEmailsDue.length, 1);
+  assert.equal(plan.employeeCareerAlertWebhooksDue.length, 1);
+  assert.equal(plan.adminCareerAlertsDue.length, 2); // Admin digest tracks both alerts unless admin disabled
+
+  // Mark webhook as sent for emp-auto-1 career alert -> email must STILL remain due, webhook must NOT!
+  const empCareerKey = `emp:${buildEmployeeCareerAlertKey(
+    'emp-auto-1',
+    'increment',
+    b1.careerProgression.nextIncrement.dueDate,
+    null
+  )}`;
+  const monthlyKey = buildEmployeeMonthlyKey('emp-auto-1', '2026-11');
+
+  const planAfterWebhook = evaluatePendingAutoDispatches({
+    prefs: {
+      ...prefs,
+      sentWebhookMonthlyMonth: '2026-11',
+      sentEmployeeMonthlyKeys: { [`wh:${monthlyKey}`]: '2026-11-28T10:00:00Z' },
+      sentCareerAlertKeys: { [`wh:${empCareerKey}`]: '2026-11-28T10:00:00Z' },
+    },
+    breakdowns: [b1, b2],
+    selectedMonth: '2026-11',
+    referenceIsoDate: '2026-11-28',
+  });
+
+  assert.equal(planAfterWebhook.adminMonthlyWebhookDue, false);
+  assert.equal(planAfterWebhook.employeeMonthlyWebhooksDue.length, 0);
+  assert.equal(planAfterWebhook.employeeCareerAlertWebhooksDue.length, 0);
+  assert.equal(planAfterWebhook.employeeMonthlyEmailsDue.length, 1);
+  assert.equal(planAfterWebhook.employeeCareerAlertEmailsDue.length, 1);
+
+  // Employee WhatsApp alert & monthly messages include DD/MM/YYYY date and net salary
+  const careerWa = buildEmployeeCareerWhatsAppMessage(plan.employeeCareerAlertsDue[0]);
+  assert.equal(careerWa.includes('زهراء محمد علي'), true);
+  assert.equal(careerWa.includes('15/01/2027'), true);
+
+  const monthlyWa = buildEmployeeMonthlyWhatsAppMessage(b1, 'تشرين الثاني (نوفمبر) 2026');
+  assert.equal(monthlyWa.includes('زهراء محمد علي'), true);
+  assert.equal(monthlyWa.includes('صافي الراتب المستحق'), true);
+});
+
 
 
 

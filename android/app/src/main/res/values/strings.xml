@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">حاسبة الرواتب العراقية</string>
+    <string name="title_activity_main">حاسبة الرواتب العراقية</string>
+    <string name="package_name">com.iraqipayroll.app</string>
+    <string name="custom_url_scheme">com.iraqipayroll.app</string>
+</resources>

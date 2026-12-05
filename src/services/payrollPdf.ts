@@ -2,7 +2,7 @@ import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas-pro';
 import { AdvanceAlertItem, GeneratedPdfResult } from '../types/delivery';
 import { PayrollSummary, SalaryBreakdown } from '../types/salary';
-import { formatIQD, tafqeetIraqiDinar } from '../utils/salary';
+import { formatIQD, formatISODateDDMMYYYY, tafqeetIraqiDinar } from '../utils/salary';
 
 function escapeHtml(value: string): string {
   return value
@@ -359,13 +359,13 @@ export async function generateSingleEmployeePayslipPdf(params: {
         <div>
           <span style="color:#64748b;">العلاوة القادمة: </span>
           <strong style="color:${cp.nextIncrement.isAlert ? '#b91c1c' : '#0f172a'};">
-            ${escapeHtml(cp.nextIncrement.dueDate || '—')} (${escapeHtml(cp.nextIncrement.statusLabel)})
+            ${escapeHtml(formatISODateDDMMYYYY(cp.nextIncrement.dueDate))} (${escapeHtml(cp.nextIncrement.statusLabel)})
           </strong>
         </div>
         <div>
           <span style="color:#64748b;">الترفيع القادم: </span>
           <strong style="color:${cp.nextPromotion.isAlert ? '#b91c1c' : '#0f172a'};">
-            ${escapeHtml(cp.nextPromotion.dueDate || '—')} (${escapeHtml(cp.nextPromotion.statusLabel)})
+            ${escapeHtml(formatISODateDDMMYYYY(cp.nextPromotion.dueDate))} (${escapeHtml(cp.nextPromotion.statusLabel)})
           </strong>
         </div>
         <div>

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { SalaryBreakdown } from '../types/salary';
-import { formatIQD } from '../utils/salary';
+import { formatIQD, formatISODateDDMMYYYY } from '../utils/salary';
 import { X, Printer, Download, Loader2, CheckCircle2, AlertCircle } from 'lucide-react';
 import { DeductionTooltip } from './DeductionTooltip';
 import { getEmployeeDeductionTooltip } from '../utils/deductionTooltips';
@@ -286,7 +286,7 @@ export const PayslipModal: React.FC<PayslipModalProps> = ({
                         cp.nextIncrement.isAlert ? 'text-red-700' : 'text-slate-800'
                       }`}
                     >
-                      {cp.nextIncrement.dueDate || '—'} ({cp.nextIncrement.statusLabel})
+                      <span dir="ltr">{formatISODateDDMMYYYY(cp.nextIncrement.dueDate)}</span> ({cp.nextIncrement.statusLabel})
                     </span>
                   </div>
                   <div>
@@ -296,7 +296,7 @@ export const PayslipModal: React.FC<PayslipModalProps> = ({
                         cp.nextPromotion.isAlert ? 'text-red-700' : 'text-slate-800'
                       }`}
                     >
-                      {cp.nextPromotion.dueDate || '—'} ({cp.nextPromotion.statusLabel})
+                      <span dir="ltr">{formatISODateDDMMYYYY(cp.nextPromotion.dueDate)}</span> ({cp.nextPromotion.statusLabel})
                     </span>
                   </div>
                   <div>

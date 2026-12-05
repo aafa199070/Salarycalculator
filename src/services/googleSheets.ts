@@ -32,7 +32,6 @@ export async function createIraqiPayrollSpreadsheet(
     body: JSON.stringify({
       properties: {
         title: sheetTitle,
-        locale: 'ar_IQ',
         autoRecalc: 'ON_CHANGE',
       },
       sheets: [
@@ -60,6 +59,9 @@ export async function createIraqiPayrollSpreadsheet(
 
   const createdSheet = await createResponse.json();
   const spreadsheetId = createdSheet.spreadsheetId;
+  const sheetId = createdSheet.sheets?.[0]?.properties?.sheetId ?? 0;
+  const actualSheetTitle =
+    createdSheet.sheets?.[0]?.properties?.title || 'كشف الرواتب العراقي';
   const spreadsheetUrl =
     createdSheet.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
 
@@ -203,8 +205,9 @@ export async function createIraqiPayrollSpreadsheet(
   const allRows = [headerRow1, headerRow2, emptyRow, columnsHeader, ...dataRows, summaryRow];
 
   // 3. كتابة البيانات إلى الجدول
+  const targetRange = `'${actualSheetTitle.replace(/'/g, "''")}'!A1`;
   const updateValuesResponse = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/'كشف الرواتب العراقي'!A1?valueInputOption=USER_ENTERED`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(targetRange)}?valueInputOption=USER_ENTERED`,
     {
       method: 'PUT',
       headers: {
@@ -212,7 +215,7 @@ export async function createIraqiPayrollSpreadsheet(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        range: "'كشف الرواتب العراقي'!A1",
+        range: targetRange,
         majorDimension: 'ROWS',
         values: allRows,
       }),
@@ -240,7 +243,7 @@ export async function createIraqiPayrollSpreadsheet(
           {
             repeatCell: {
               range: {
-                sheetId: 0,
+                sheetId,
                 startRowIndex: 3,
                 endRowIndex: 4,
                 startColumnIndex: 0,
@@ -265,7 +268,7 @@ export async function createIraqiPayrollSpreadsheet(
           {
             repeatCell: {
               range: {
-                sheetId: 0,
+                sheetId,
                 startRowIndex: 0,
                 endRowIndex: 1,
                 startColumnIndex: 0,
@@ -287,7 +290,7 @@ export async function createIraqiPayrollSpreadsheet(
           {
             repeatCell: {
               range: {
-                sheetId: 0,
+                sheetId,
                 startRowIndex: 4 + dataRows.length,
                 endRowIndex: 5 + dataRows.length,
                 startColumnIndex: 0,

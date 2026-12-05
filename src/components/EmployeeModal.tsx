@@ -15,6 +15,7 @@ import {
   calculateEmployeeSalary,
   applyAutoAdvancementToEmployee,
   formatIQD,
+  formatISODateDDMMYYYY,
   getTodayISODate,
   formatArabicMonthsLabel,
 } from '../utils/salary';
@@ -35,15 +36,23 @@ import {
   PlusCircle,
   Info,
   TrendingUp,
+  Mail,
+  MessageCircle,
 } from 'lucide-react';
 import { DeductionTooltip } from './DeductionTooltip';
 import { getEmployeeDeductionTooltip } from '../utils/deductionTooltips';
+import {
+  formatWhatsAppDisplay,
+  isValidEmailAddress,
+  normalizeWhatsAppNumber,
+} from '../utils/deliveryAlerts';
 
 interface EmployeeModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSave: (employee: EmployeeSalaryInput) => void;
   initialEmployee?: EmployeeSalaryInput | null;
+  prefillGradeStage?: { grade: number; stage: number } | null;
   defaultAlertMonths?: number;
 }
 
@@ -87,6 +96,9 @@ const DEFAULT_EMPLOYEE: EmployeeSalaryInput = {
   addedServiceScope: 'both',
   addedServiceDirection: 'advance',
   addedServiceType: 'خدمة عقدية',
+  email: '',
+  whatsappNumber: '',
+  autoNotifyEnabled: true,
   notes: '',
 };
 
@@ -95,6 +107,7 @@ export const EmployeeModal: React.FC<EmployeeModalProps> = ({
   onClose,
   onSave,
   initialEmployee,
+  prefillGradeStage,
   defaultAlertMonths = 3,
 }) => {
   const [formData, setFormData] = useState<EmployeeSalaryInput>(DEFAULT_EMPLOYEE);
@@ -105,15 +118,20 @@ export const EmployeeModal: React.FC<EmployeeModalProps> = ({
     if (initialEmployee) {
       setFormData({ ...initialEmployee });
     } else {
+      const targetGrade = prefillGradeStage?.grade || DEFAULT_EMPLOYEE.grade || 7;
+      const targetStage = prefillGradeStage?.stage || DEFAULT_EMPLOYEE.stage || 1;
       setFormData({
         ...DEFAULT_EMPLOYEE,
         id: 'emp-' + Date.now().toString(36),
         employeeNumber: `IQ-${Math.floor(10000 + Math.random() * 90000)}`,
+        grade: targetGrade,
+        stage: targetStage,
+        customBaseSalary: getGovernmentBaseSalary(targetGrade, targetStage),
       });
     }
     setErrors({});
     setActiveTab('info');
-  }, [initialEmployee, isOpen]);
+  }, [initialEmployee, prefillGradeStage, isOpen]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -196,6 +214,9 @@ export const EmployeeModal: React.FC<EmployeeModalProps> = ({
     }
     if (!formData.jobTitle.trim()) {
       newErrors.jobTitle = 'يرجى إدخال العنوان الوظيفي';
+    }
+    if (formData.email && formData.email.trim() && !isValidEmailAddress(formData.email)) {
+      newErrors.email = 'يرجى إدخال بريد إلكتروني صحيح للموظف أو تركه فارغاً';
     }
 
     if (Object.keys(newErrors).length > 0) {
@@ -970,8 +991,8 @@ export const EmployeeModal: React.FC<EmployeeModalProps> = ({
                       >
                         <div>
                           <span className="block text-[10px] opacity-75">موعد العلاوة القادمة:</span>
-                          <span className="font-mono font-bold">
-                            {previewBreakdown.careerProgression.nextIncrement.dueDate || '—'}
+                          <span className="font-mono font-bold" dir="ltr">
+                            {formatISODateDDMMYYYY(previewBreakdown.careerProgression.nextIncrement.dueDate)}
                           </span>
                         </div>
                         <span
@@ -994,8 +1015,8 @@ export const EmployeeModal: React.FC<EmployeeModalProps> = ({
                       >
                         <div>
                           <span className="block text-[10px] opacity-75">موعد الترفيع القادم:</span>
-                          <span className="font-mono font-bold">
-                            {previewBreakdown.careerProgression.nextPromotion.dueDate || '—'}
+                          <span className="font-mono font-bold" dir="ltr">
+                            {formatISODateDDMMYYYY(previewBreakdown.careerProgression.nextPromotion.dueDate)}
                           </span>
                         </div>
                         <span
@@ -1036,6 +1057,89 @@ export const EmployeeModal: React.FC<EmployeeModalProps> = ({
                     ملاحظة قانونية: الحد الأقصى لكتب الشكر الاعتيادية المحتسبة في السنة الواحدة قانوناً هو 3 كتب (3 أشهر)، وتُحتسب كتب السنوات السابقة للترفيع.
                   </p>
                 )}
+              </div>
+
+              {/* Concerned Employee Contact & Auto-Notify Settings */}
+              <div className="bg-slate-50 dark:bg-slate-800/50 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700/80 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                      <Mail className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                      <span>بيانات التواصل والإرسال التلقائي للشخص المعني</span>
+                    </h4>
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      تُستخدم لإرسال قسيمة الراتب الشهرية وتنبيهات العلاوة والترفيع القادمة مباشرة إلى هذا الموظف تلقائياً.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor="employee-email-input"
+                      className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      البريد الإلكتروني للموظف (Email)
+                    </label>
+                    <input
+                      id="employee-email-input"
+                      type="email"
+                      dir="ltr"
+                      value={formData.email || ''}
+                      onChange={(e) => handleChange('email', e.target.value)}
+                      placeholder="employee@example.com"
+                      className="w-full text-xs p-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 font-mono text-left"
+                    />
+                    {errors.email && (
+                      <p className="text-[10px] text-red-600 dark:text-red-400 mt-1">{errors.email}</p>
+                    )}
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="employee-whatsapp-input"
+                      className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1 flex items-center gap-1"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5 text-green-600 dark:text-green-400" />
+                      <span>رقم الواتساب (WhatsApp)</span>
+                    </label>
+                    <input
+                      id="employee-whatsapp-input"
+                      type="tel"
+                      dir="ltr"
+                      value={formData.whatsappNumber || ''}
+                      onChange={(e) => handleChange('whatsappNumber', e.target.value)}
+                      placeholder="07701234567 أو +964..."
+                      className="w-full text-xs p-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 font-mono text-left"
+                    />
+                    {Boolean(formData.whatsappNumber?.trim()) && (
+                      <p
+                        className={`text-[10px] mt-1 ${
+                          normalizeWhatsAppNumber(formData.whatsappNumber || '')
+                            ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {normalizeWhatsAppNumber(formData.whatsappNumber || '')
+                          ? `الرقم المعتمد: ${formatWhatsAppDisplay(normalizeWhatsAppNumber(formData.whatsappNumber || ''))}`
+                          : 'أدخل رقم عراقي صحيح (مثال: 07701234567)'}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer pt-0.5">
+                  <input
+                    id="employee-auto-notify-checkbox"
+                    type="checkbox"
+                    checked={formData.autoNotifyEnabled !== false}
+                    onChange={(e) => handleChange('autoNotifyEnabled', e.target.checked)}
+                    className="w-4 h-4 accent-emerald-600 rounded cursor-pointer"
+                  />
+                  <span>
+                    تفعيل الإرسال التلقائي للتقارير الشهرية وتنبيهات العلاوة والترفيع لهذا الموظف
+                  </span>
+                </label>
               </div>
 
               <div>

@@ -327,6 +327,18 @@ export function formatArabicMonthsLabel(months: number): string {
   return `${months} شهراً`;
 }
 
+/**
+ * تنسيق التاريخ القياسي (YYYY-MM-DD) إلى صيغة يوم/شهر/سنة (DD/MM/YYYY)
+ */
+export function formatISODateDDMMYYYY(isoDate: string | null | undefined): string {
+  if (!isoDate) return '—';
+  const parts = isoDate.split('-');
+  if (parts.length !== 3) return isoDate;
+  const [year, month, day] = parts;
+  if (!year || !month || !day) return isoDate;
+  return `${day.padStart(2, '0')}/${month.padStart(2, '0')}/${year}`;
+}
+
 export function evaluateMilestoneStatus(
   dueDate: string | null,
   referenceIsoDate: string,

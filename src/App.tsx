@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { User } from 'firebase/auth';
 import {
   AlertTriangle,
@@ -12,12 +12,14 @@ import {
   Bell,
   BellRing,
   BellOff,
-  Calendar,
-  Award,
   Mail,
   MessageCircle,
   Send,
   SlidersHorizontal,
+  ArrowLeft,
+  Zap,
+  CheckCircle2,
+  History,
 } from 'lucide-react';
 import {
   BrowserNotificationPermission,
@@ -31,37 +33,56 @@ import {
 import {
   EmployeeSalaryInput,
   SalaryBreakdown,
-  PayrollSummary,
 } from './types/salary';
 import {
   INITIAL_SAMPLE_EMPLOYEES,
   calculateEmployeeSalary,
   calculatePayrollSummary,
-  formatIQD,
   formatArabicMonthsLabel,
 } from './utils/salary';
 import { exportToCSV } from './services/googleSheets';
 import { initAuth, googleSignIn, logout } from './services/firebaseAuth';
 
 // Components
+import { Sidebar, AppSection } from './components/Sidebar';
 import { Header } from './components/Header';
 import { SummaryCards } from './components/SummaryCards';
 import { EmployeeTable } from './components/EmployeeTable';
 import { EmployeeModal } from './components/EmployeeModal';
 import { PayslipModal } from './components/PayslipModal';
 import { GoogleSheetsExportModal } from './components/GoogleSheetsExportModal';
-import { IraqiSalaryScaleGuide } from './components/IraqiSalaryScaleGuide';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal';
 import { DeliverySettingsModal } from './components/DeliverySettingsModal';
 import { AppSettingsModal } from './components/AppSettingsModal';
+import { ProgressionWorkspace } from './components/ProgressionWorkspace';
+import { ScaleWorkspace } from './components/ScaleWorkspace';
+import { ReportsWorkspace } from './components/ReportsWorkspace';
 import { DeliveryPreferences } from './types/delivery';
 import {
+  appendDispatchLog,
+  buildEmployeeCareerAlertKey,
+  buildEmployeeMonthlyKey,
+  buildEmployeeMonthlyWhatsAppMessage,
+  evaluatePendingAutoDispatches,
+  filterAdvanceCareerAlerts,
   isMonthlyAutoSummaryDue,
   isValidEmailAddress,
   loadDeliveryPreferences,
   normalizeWhatsAppNumber,
   saveDeliveryPreferences,
 } from './utils/deliveryAlerts';
+import {
+  generatePayrollSummaryPdf,
+  generateSingleEmployeePayslipPdf,
+} from './services/payrollPdf';
+import {
+  buildEmployeeCareerWebhookPayload,
+  buildMonthlyAdminWebhookPayload,
+  dispatchAutomatedWebhook,
+  sendCareerDueAlertEmail,
+  sendEmployeeMonthlyPayslipEmail,
+  sendPayrollSummaryEmail,
+} from './services/gmailDelivery';
 
 const MONTH_NAMES_AR: Record<string, string> = {
   '01': 'كانون الثاني (يناير)',
@@ -82,6 +103,10 @@ const MONTH_NAMES_AR: Record<string, string> = {
 let lastDispatchedAlertSignature: string | null = null;
 
 export default function App() {
+  // Active workspace navigation & mobile drawer
+  const [activeSection, setActiveSection] = useState<AppSection>('overview');
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+
   // Theme state synced with localStorage & html.dark
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
@@ -115,7 +140,6 @@ export default function App() {
   // Employee data state with version migration
   const [employees, setEmployees] = useState<EmployeeSalaryInput[]>(() => {
     try {
-      // Check v2 key first
       const savedV2 = localStorage.getItem('iraqi_payroll_employees_v2');
       if (savedV2) {
         const parsed = JSON.parse(savedV2);
@@ -143,7 +167,6 @@ export default function App() {
           });
         }
       }
-      // If only old v1 exists, remove it so the new official scale takes precedence
       localStorage.removeItem('iraqi_payroll_employees');
     } catch (e) {
       console.warn('Could not read from localStorage:', e);
@@ -226,22 +249,34 @@ export default function App() {
   // Modals state
   const [isEmployeeModalOpen, setIsEmployeeModalOpen] = useState(false);
   const [editingEmployee, setEditingEmployee] = useState<EmployeeSalaryInput | null>(null);
+  const [prefillGradeStage, setPrefillGradeStage] = useState<{ grade: number; stage: number } | null>(null);
 
   const [isPayslipModalOpen, setIsPayslipModalOpen] = useState(false);
   const [activePayslip, setActivePayslip] = useState<SalaryBreakdown | null>(null);
 
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
-  const [isScaleGuideOpen, setIsScaleGuideOpen] = useState(false);
   const [isDeliveryModalOpen, setIsDeliveryModalOpen] = useState(false);
   const [isAppSettingsOpen, setIsAppSettingsOpen] = useState(false);
-  const [deliveryModalInitialTab, setDeliveryModalInitialTab] = useState<'email' | 'whatsapp'>('email');
+  const [deliveryModalInitialTab, setDeliveryModalInitialTab] = useState<
+    'email' | 'whatsapp' | 'logs'
+  >('email');
   const [deliveryModalConfirmSend, setDeliveryModalConfirmSend] = useState(false);
 
   const [deliveryPrefs, setDeliveryPrefs] = useState<DeliveryPreferences>(() =>
     loadDeliveryPreferences()
   );
+  const deliveryPrefsRef = useRef(deliveryPrefs);
+  deliveryPrefsRef.current = deliveryPrefs;
+
+  const isAutoDispatchRunningRef = useRef(false);
+  const [isAutoDispatching, setIsAutoDispatching] = useState(false);
+  const [autoDispatchNotice, setAutoDispatchNotice] = useState<{
+    type: 'success' | 'warning';
+    message: string;
+  } | null>(null);
 
   const handleUpdateDeliveryPrefs = useCallback((next: DeliveryPreferences) => {
+    deliveryPrefsRef.current = next;
     setDeliveryPrefs(next);
     saveDeliveryPreferences(next);
   }, []);
@@ -270,12 +305,42 @@ export default function App() {
     ).length;
   }, [employees]);
 
+  const concernedEmailCount = useMemo(() => {
+    return employees.filter(
+      (emp) => emp.autoNotifyEnabled !== false && isValidEmailAddress(emp.email || '')
+    ).length;
+  }, [employees]);
+
+  const concernedWhatsAppCount = useMemo(() => {
+    return employees.filter(
+      (emp) =>
+        emp.autoNotifyEnabled !== false &&
+        Boolean(normalizeWhatsAppNumber(emp.whatsappNumber || ''))
+    ).length;
+  }, [employees]);
+
   const careerAlertEmployees = useMemo(() => {
     return breakdowns.filter((b) => b.careerProgression.hasAnyRedAlert);
   }, [breakdowns]);
 
+  const autoAdvancedCount = useMemo(() => {
+    return breakdowns.filter((b) => b.autoAdvancement.hasAutoAdvanced).length;
+  }, [breakdowns]);
+
+  const pendingAutoPlan = useMemo(
+    () =>
+      evaluatePendingAutoDispatches({
+        prefs: deliveryPrefs,
+        breakdowns,
+        selectedMonth,
+      }),
+    [deliveryPrefs, breakdowns, selectedMonth]
+  );
+
   const isMonthlyReportDue = useMemo(
-    () => isMonthlyAutoSummaryDue(deliveryPrefs, selectedMonth),
+    () =>
+      !deliveryPrefs.autoDispatchAuthorized &&
+      isMonthlyAutoSummaryDue(deliveryPrefs, selectedMonth),
     [deliveryPrefs, selectedMonth]
   );
 
@@ -288,7 +353,7 @@ export default function App() {
   );
 
   const openDeliveryModal = useCallback(
-    (tab: 'email' | 'whatsapp' = 'email', confirmSend = false) => {
+    (tab: 'email' | 'whatsapp' | 'logs' = 'email', confirmSend = false) => {
       setDeliveryModalInitialTab(tab);
       setDeliveryModalConfirmSend(confirmSend);
       setIsDeliveryModalOpen(true);
@@ -307,11 +372,9 @@ export default function App() {
     message: string;
   } | null>(null);
 
-  const scrollToAlertsBanner = useCallback(() => {
-    const el = document.getElementById('career-alerts-banner');
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
+  const focusAlertsView = useCallback(() => {
+    setActiveSection('progression');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
   // Listen to browser permission changes when Permissions API is supported
@@ -354,12 +417,12 @@ export default function App() {
     if (lastDispatchedAlertSignature === payload.signature) return;
 
     const res = dispatchCareerAlertNotification(careerAlertEmployees, {
-      onClick: scrollToAlertsBanner,
+      onClick: focusAlertsView,
     });
     if (res.sent) {
       lastDispatchedAlertSignature = payload.signature;
     }
-  }, [careerAlertEmployees, notificationPermission, notificationsEnabled, scrollToAlertsBanner]);
+  }, [careerAlertEmployees, notificationPermission, notificationsEnabled, focusAlertsView]);
 
   const handleSendNotificationNow = useCallback(async () => {
     let currentPermission = getBrowserNotificationPermission();
@@ -408,7 +471,7 @@ export default function App() {
     }
 
     const res = dispatchCareerAlertNotification(careerAlertEmployees, {
-      onClick: scrollToAlertsBanner,
+      onClick: focusAlertsView,
     });
 
     if (res.sent && res.payload) {
@@ -429,10 +492,10 @@ export default function App() {
     } else if (res.reason === 'constructor_error') {
       setNotificationNotice({
         type: 'warning',
-        message: 'تعذر عرض إشعار المتصفح في هذا المتصفح، ولكن التنبيهات ظاهرة أدناه في الكشف.',
+        message: 'تعذر عرض إشعار المتصفح في هذا المتصفح، ولكن التنبيهات ظاهرة في قسم العلاوات والترفيع.',
       });
     }
-  }, [careerAlertEmployees, scrollToAlertsBanner]);
+  }, [careerAlertEmployees, focusAlertsView]);
 
   const handleToggleNotifications = useCallback(async () => {
     if (notificationPermission === 'granted') {
@@ -442,7 +505,7 @@ export default function App() {
       if (nextEnabled) {
         if (careerAlertEmployees.length > 0) {
           const res = dispatchCareerAlertNotification(careerAlertEmployees, {
-            onClick: scrollToAlertsBanner,
+            onClick: focusAlertsView,
           });
           if (res.sent && res.payload) {
             lastDispatchedAlertSignature = res.payload.signature;
@@ -467,7 +530,7 @@ export default function App() {
     handleSendNotificationNow,
     notificationPermission,
     notificationsEnabled,
-    scrollToAlertsBanner,
+    focusAlertsView,
   ]);
 
   // Month label in Arabic
@@ -482,13 +545,408 @@ export default function App() {
     return calculatePayrollSummary(breakdowns, selectedMonth);
   }, [breakdowns, selectedMonth]);
 
+  // Hands-free Automatic Dispatch Engine (Monthly Reports + Per-Employee Payslips + Upcoming Career Alerts)
+  const runAutoDispatchCycle = useCallback(async () => {
+    const currentPrefs = deliveryPrefsRef.current;
+    if (!currentPrefs.autoDispatchAuthorized || isAutoDispatchRunningRef.current) return;
+    if (breakdowns.length === 0) return;
+
+    const plan = evaluatePendingAutoDispatches({
+      prefs: currentPrefs,
+      breakdowns,
+      selectedMonth,
+    });
+
+    const canSendEmailNow = Boolean(token) && plan.totalPendingEmailCount > 0;
+    const canSendWebhookNow = plan.totalPendingWebhookCount > 0;
+
+    if (!canSendEmailNow && !canSendWebhookNow) return;
+
+    isAutoDispatchRunningRef.current = true;
+    setIsAutoDispatching(true);
+
+    let nextPrefs: DeliveryPreferences = {
+      ...currentPrefs,
+      sentCareerAlertKeys: { ...(currentPrefs.sentCareerAlertKeys || {}) },
+      sentEmployeeMonthlyKeys: { ...(currentPrefs.sentEmployeeMonthlyKeys || {}) },
+      dispatchLogs: [...(currentPrefs.dispatchLogs || [])],
+    };
+
+    let sentCount = 0;
+    let failedCount = 0;
+    const alertItems = filterAdvanceCareerAlerts(breakdowns, currentPrefs.advanceAlertMonths);
+
+    try {
+      // 1) Automated Gmail dispatches (when session token is active)
+      if (canSendEmailNow && token) {
+        if (plan.adminMonthlyEmailDue) {
+          try {
+            const pdf = currentPrefs.includePdfAttachment
+              ? await generatePayrollSummaryPdf({
+                  breakdowns,
+                  summary,
+                  monthLabel,
+                  selectedMonth,
+                  alertItems,
+                  advanceAlertMonths: currentPrefs.advanceAlertMonths,
+                })
+              : null;
+            const res = await sendPayrollSummaryEmail({
+              accessToken: token,
+              recipientEmail: currentPrefs.recipientEmail,
+              summary,
+              monthLabel,
+              alertItems,
+              advanceAlertMonths: currentPrefs.advanceAlertMonths,
+              pdfAttachment: pdf,
+            });
+            nextPrefs.lastSentMonth = selectedMonth;
+            nextPrefs.lastSentAt = res.sentAt;
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'monthly_admin_summary',
+              channel: 'gmail',
+              recipientName: 'الإدارة / مسؤول الرواتب',
+              recipientTarget: res.recipientEmail,
+              status: 'sent',
+              summary: `إرسال تلقائي لملخص شهر ${monthLabel}`,
+            });
+            sentCount++;
+          } catch (err: any) {
+            failedCount++;
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'monthly_admin_summary',
+              channel: 'gmail',
+              recipientName: 'الإدارة / مسؤول الرواتب',
+              recipientTarget: currentPrefs.recipientEmail,
+              status: 'failed',
+              summary: err?.message || 'فشل الإرسال التلقائي عبر Gmail',
+            });
+          }
+        }
+
+        for (const empBreakdown of plan.employeeMonthlyEmailsDue) {
+          const emp = empBreakdown.employee;
+          const mKey = buildEmployeeMonthlyKey(empBreakdown.id, selectedMonth);
+          try {
+            const pdf = currentPrefs.includePdfAttachment
+              ? await generateSingleEmployeePayslipPdf({
+                  breakdown: empBreakdown,
+                  monthLabel,
+                  selectedMonth,
+                })
+              : null;
+            const res = await sendEmployeeMonthlyPayslipEmail({
+              accessToken: token,
+              breakdown: empBreakdown,
+              monthLabel,
+              pdfAttachment: pdf,
+            });
+            nextPrefs.sentEmployeeMonthlyKeys[`email:${mKey}`] = res.sentAt;
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'monthly_employee_payslip',
+              channel: 'gmail',
+              recipientName: emp.name,
+              recipientTarget: res.recipientEmail,
+              status: 'sent',
+              summary: `إرسال تلقائي لقسيمة شهر ${monthLabel}`,
+            });
+            sentCount++;
+          } catch (err: any) {
+            failedCount++;
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'monthly_employee_payslip',
+              channel: 'gmail',
+              recipientName: emp.name,
+              recipientTarget: emp.email || '',
+              status: 'failed',
+              summary: err?.message || 'فشل إرسال قسيمة الموظف',
+            });
+          }
+        }
+
+        if (
+          plan.adminCareerAlertsDue.length > 0 &&
+          currentPrefs.emailEnabled &&
+          isValidEmailAddress(currentPrefs.recipientEmail)
+        ) {
+          try {
+            const res = await sendCareerDueAlertEmail({
+              accessToken: token,
+              recipientEmail: currentPrefs.recipientEmail,
+              mode: 'admin',
+              alertItems: plan.adminCareerAlertsDue,
+              advanceAlertMonths: currentPrefs.advanceAlertMonths,
+            });
+            for (const item of plan.adminCareerAlertsDue) {
+              const cp = item.breakdown.careerProgression;
+              const kind =
+                item.incrementSoon && item.promotionSoon
+                  ? 'both'
+                  : item.incrementSoon
+                  ? 'increment'
+                  : 'promotion';
+              const adminKey = `admin:${buildEmployeeCareerAlertKey(
+                item.breakdown.id,
+                kind,
+                item.incrementSoon ? cp.nextIncrement.dueDate : null,
+                item.promotionSoon ? cp.nextPromotion.dueDate : null
+              )}`;
+              nextPrefs.sentCareerAlertKeys[adminKey] = res.sentAt;
+            }
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'career_admin_digest',
+              channel: 'gmail',
+              recipientName: 'الإدارة / مسؤول الرواتب',
+              recipientTarget: res.recipientEmail,
+              status: 'sent',
+              summary: `تنبيه تلقائي لـ ${plan.adminCareerAlertsDue.length} موظفين باقتراب العلاوة/الترفيع`,
+            });
+            sentCount++;
+          } catch (err: any) {
+            failedCount++;
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'career_admin_digest',
+              channel: 'gmail',
+              recipientName: 'الإدارة / مسؤول الرواتب',
+              recipientTarget: currentPrefs.recipientEmail,
+              status: 'failed',
+              summary: err?.message || 'فشل إرسال تنبيه الاستحقاقات للإدارة',
+            });
+          }
+        }
+
+        for (const item of plan.employeeCareerAlertEmailsDue) {
+          const emp = item.breakdown.employee;
+          const cp = item.breakdown.careerProgression;
+          const kind =
+            item.incrementSoon && item.promotionSoon
+              ? 'both'
+              : item.incrementSoon
+              ? 'increment'
+              : 'promotion';
+          const empKey = `emp:${buildEmployeeCareerAlertKey(
+            item.breakdown.id,
+            kind,
+            item.incrementSoon ? cp.nextIncrement.dueDate : null,
+            item.promotionSoon ? cp.nextPromotion.dueDate : null
+          )}`;
+          try {
+            const res = await sendCareerDueAlertEmail({
+              accessToken: token,
+              recipientEmail: emp.email || '',
+              mode: 'employee',
+              alertItems: [item],
+              advanceAlertMonths: emp.customAlertMonths ?? currentPrefs.advanceAlertMonths,
+            });
+            nextPrefs.sentCareerAlertKeys[`email:${empKey}`] = res.sentAt;
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'career_employee_alert',
+              channel: 'gmail',
+              recipientName: emp.name,
+              recipientTarget: res.recipientEmail,
+              status: 'sent',
+              summary: `تنبيه تلقائي للموظف بموعد العلاوة/الترفيع القادم`,
+            });
+            sentCount++;
+          } catch (err: any) {
+            failedCount++;
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'career_employee_alert',
+              channel: 'gmail',
+              recipientName: emp.name,
+              recipientTarget: emp.email || '',
+              status: 'failed',
+              summary: err?.message || 'فشل إرسال تنبيه الاستحقاق للموظف',
+            });
+          }
+        }
+      }
+
+      // 2) Automated Webhook dispatches (WhatsApp Business / Make / n8n / External)
+      if (canSendWebhookNow) {
+        const nowIso = new Date().toISOString();
+
+        if (plan.adminMonthlyWebhookDue) {
+          try {
+            await dispatchAutomatedWebhook({
+              webhookUrl: currentPrefs.webhookUrl,
+              payload: buildMonthlyAdminWebhookPayload({
+                summary,
+                breakdowns,
+                monthLabel,
+                selectedMonth,
+                alertItems,
+                recipientEmail: currentPrefs.recipientEmail,
+                whatsappNumber: currentPrefs.whatsappNumber,
+              }),
+            });
+            nextPrefs.sentWebhookMonthlyMonth = selectedMonth;
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'monthly_admin_summary',
+              channel: 'webhook',
+              recipientName: 'الإدارة (Webhook آلي)',
+              recipientTarget: currentPrefs.whatsappNumber || currentPrefs.webhookUrl,
+              status: 'sent',
+              summary: `إرسال آلي لملخص شهر ${monthLabel} عبر Webhook`,
+            });
+            sentCount++;
+          } catch (err: any) {
+            failedCount++;
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'monthly_admin_summary',
+              channel: 'webhook',
+              recipientName: 'الإدارة (Webhook آلي)',
+              recipientTarget: currentPrefs.webhookUrl,
+              status: 'failed',
+              summary: err?.message || 'فشل إرسال الملخص الشهري عبر Webhook',
+            });
+          }
+        }
+
+        for (const empBreakdown of plan.employeeMonthlyWebhooksDue) {
+          const emp = empBreakdown.employee;
+          const mKey = buildEmployeeMonthlyKey(empBreakdown.id, selectedMonth);
+          const waPhone = normalizeWhatsAppNumber(emp.whatsappNumber || '');
+          try {
+            await dispatchAutomatedWebhook({
+              webhookUrl: currentPrefs.webhookUrl,
+              payload: {
+                event: 'monthly_payroll_report',
+                triggeredAt: nowIso,
+                month: selectedMonth,
+                monthLabel,
+                recipient: {
+                  role: 'employee',
+                  name: emp.name,
+                  email: emp.email || undefined,
+                  whatsappNumber: waPhone || undefined,
+                },
+                messageText: buildEmployeeMonthlyWhatsAppMessage(empBreakdown, monthLabel),
+              },
+            });
+            nextPrefs.sentEmployeeMonthlyKeys[`wh:${mKey}`] = nowIso;
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'monthly_employee_payslip',
+              channel: 'webhook',
+              recipientName: emp.name,
+              recipientTarget: `+${waPhone}`,
+              status: 'sent',
+              summary: `إرسال آلي لقسيمة شهر ${monthLabel} عبر Webhook/واتساب`,
+            });
+            sentCount++;
+          } catch (err: any) {
+            failedCount++;
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'monthly_employee_payslip',
+              channel: 'webhook',
+              recipientName: emp.name,
+              recipientTarget: `+${waPhone}`,
+              status: 'failed',
+              summary: err?.message || 'فشل إرسال القسيمة عبر Webhook',
+            });
+          }
+        }
+
+        for (const item of plan.employeeCareerAlertWebhooksDue) {
+          const emp = item.breakdown.employee;
+          const cp = item.breakdown.careerProgression;
+          const kind =
+            item.incrementSoon && item.promotionSoon
+              ? 'both'
+              : item.incrementSoon
+              ? 'increment'
+              : 'promotion';
+          const empKey = `emp:${buildEmployeeCareerAlertKey(
+            item.breakdown.id,
+            kind,
+            item.incrementSoon ? cp.nextIncrement.dueDate : null,
+            item.promotionSoon ? cp.nextPromotion.dueDate : null
+          )}`;
+          const waPhone = normalizeWhatsAppNumber(emp.whatsappNumber || '');
+          try {
+            await dispatchAutomatedWebhook({
+              webhookUrl: currentPrefs.webhookUrl,
+              payload: buildEmployeeCareerWebhookPayload(item),
+            });
+            nextPrefs.sentCareerAlertKeys[`wh:${empKey}`] = nowIso;
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'career_employee_alert',
+              channel: 'webhook',
+              recipientName: emp.name,
+              recipientTarget: `+${waPhone}`,
+              status: 'sent',
+              summary: `إرسال آلي لتنبيه العلاوة/الترفيع عبر Webhook/واتساب`,
+            });
+            sentCount++;
+          } catch (err: any) {
+            failedCount++;
+            nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+              kind: 'career_employee_alert',
+              channel: 'webhook',
+              recipientName: emp.name,
+              recipientTarget: `+${waPhone}`,
+              status: 'failed',
+              summary: err?.message || 'فشل إرسال تنبيه الاستحقاق عبر Webhook',
+            });
+          }
+        }
+      }
+
+      handleUpdateDeliveryPrefs(nextPrefs);
+
+      if (sentCount > 0) {
+        setAutoDispatchNotice({
+          type: 'success',
+          message: `تم الإرسال التلقائي لـ ${sentCount} ${
+            sentCount === 1 ? 'إشعار/تقرير' : 'إشعارات وتقارير'
+          } بنجاح دون تدخل يدوي${failedCount > 0 ? ` (وتعذر ${failedCount})` : ''}.`,
+        });
+      } else if (failedCount > 0) {
+        setAutoDispatchNotice({
+          type: 'warning',
+          message: `تعذر إكمال ${failedCount} عملية إرسال تلقائي. راجع سجل الإرسال للتفاصيل.`,
+        });
+      }
+    } finally {
+      isAutoDispatchRunningRef.current = false;
+      setIsAutoDispatching(false);
+    }
+  }, [breakdowns, handleUpdateDeliveryPrefs, monthLabel, selectedMonth, summary, token]);
+
+  useEffect(() => {
+    if (!deliveryPrefs.autoDispatchAuthorized) return;
+    runAutoDispatchCycle();
+  }, [
+    deliveryPrefs.autoDispatchAuthorized,
+    deliveryPrefs.autoSendMonthlyReport,
+    deliveryPrefs.autoSendCareerAlerts,
+    deliveryPrefs.autoSendToEmployees,
+    deliveryPrefs.autoSendToAdmin,
+    deliveryPrefs.monthlySendDay,
+    deliveryPrefs.advanceAlertMonths,
+    deliveryPrefs.webhookEnabled,
+    deliveryPrefs.webhookUrl,
+    token,
+    selectedMonth,
+    breakdowns,
+    runAutoDispatchCycle,
+  ]);
+
   // Handlers for employee CRUD
   const handleOpenAddModal = () => {
     setEditingEmployee(null);
+    setPrefillGradeStage(null);
+    setIsEmployeeModalOpen(true);
+  };
+
+  const handleAddWithGradeStage = (grade: number, stage: number) => {
+    setEditingEmployee(null);
+    setPrefillGradeStage({ grade, stage });
     setIsEmployeeModalOpen(true);
   };
 
   const handleEditEmployee = (emp: EmployeeSalaryInput) => {
+    setPrefillGradeStage(null);
     setEditingEmployee(emp);
     setIsEmployeeModalOpen(true);
   };
@@ -548,351 +1006,422 @@ export default function App() {
   };
 
   const handlePrintAll = () => {
-    window.print();
+    if (activeSection !== 'overview') {
+      setActiveSection('overview');
+      setTimeout(() => {
+        window.print();
+      }, 100);
+    } else {
+      window.print();
+    }
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col font-['Cairo',sans-serif] transition-colors duration-150">
-      <div className="app-main-shell min-h-screen flex flex-col">
-        {/* Header */}
-      <Header
-        user={user}
-        token={token}
-        onLogin={handleLogin}
-        onLogout={handleLogout}
-        isLoggingIn={isLoggingIn}
-        onOpenAddModal={handleOpenAddModal}
-        onOpenExportModal={() => setIsExportModalOpen(true)}
-        onOpenScaleGuide={() => setIsScaleGuideOpen(true)}
-        onExportCSV={handleExportCSV}
-        onPrintAll={handlePrintAll}
-        onResetDefaults={handleResetDefaults}
-        selectedMonth={selectedMonth}
-        onSelectMonth={setSelectedMonth}
-        totalEmployees={employees.length}
-        theme={theme}
-        onToggleTheme={handleToggleTheme}
-        notificationPermission={notificationPermission}
-        notificationsEnabled={notificationsEnabled}
-        careerAlertCount={careerAlertEmployees.length}
-        onToggleNotifications={handleToggleNotifications}
-        onOpenDeliveryModal={() => openDeliveryModal('email', false)}
-        isDeliveryConfigured={isDeliveryConfigured}
-        onOpenAppSettings={() => setIsAppSettingsOpen(true)}
-        defaultAlertMonths={deliveryPrefs.advanceAlertMonths}
-        customAlertEmployeeCount={customAlertEmployeeCount}
-      />
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-['Cairo',sans-serif] transition-colors duration-150">
+      <div className="app-main-shell min-h-screen flex">
+        {/* RTL Navigation Sidebar (Right Rail on Desktop, Drawer on Mobile) */}
+        <Sidebar
+          activeSection={activeSection}
+          onSelectSection={setActiveSection}
+          isMobileOpen={isMobileSidebarOpen}
+          onCloseMobile={() => setIsMobileSidebarOpen(false)}
+          totalEmployees={employees.length}
+          careerAlertCount={careerAlertEmployees.length}
+          autoAdvancedCount={autoAdvancedCount}
+          onOpenAppSettings={() => setIsAppSettingsOpen(true)}
+          onResetDefaults={handleResetDefaults}
+          notificationPermission={notificationPermission}
+          notificationsEnabled={notificationsEnabled}
+          onToggleNotifications={handleToggleNotifications}
+          customAlertEmployeeCount={customAlertEmployeeCount}
+          selectedMonth={selectedMonth}
+          onSelectMonth={setSelectedMonth}
+          isGoogleConnected={Boolean(user && token)}
+          userDisplayName={user?.displayName || user?.email}
+          isLoggingIn={isLoggingIn}
+          onLogin={handleLogin}
+          onLogout={handleLogout}
+        />
 
-      {/* Main Content */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5 space-y-5">
-        {/* Auth Notice Banner (shown when popup closed/blocked outside export modal) */}
-        {authNotice && !isExportModalOpen && (
-          <div
-            className={`no-print rounded-xl border p-3 flex items-center justify-between gap-3 text-xs ${
-              authNotice.type === 'error'
-                ? 'bg-red-50 dark:bg-red-950/60 border-red-200 dark:border-red-800/70 text-red-800 dark:text-red-200'
-                : 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800/70 text-amber-900 dark:text-amber-200'
-            }`}
-          >
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>{authNotice.message}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setAuthNotice(null)}
-              className="p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer"
-              aria-label="إغلاق التنبيه"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        )}
+        {/* Workspace Column */}
+        <div className="flex-1 min-w-0 flex flex-col">
+          <Header
+            activeSection={activeSection}
+            onOpenMobileMenu={() => setIsMobileSidebarOpen(true)}
+            user={user}
+            token={token}
+            onLogin={handleLogin}
+            onLogout={handleLogout}
+            isLoggingIn={isLoggingIn}
+            onOpenAddModal={handleOpenAddModal}
+            selectedMonth={selectedMonth}
+            onSelectMonth={setSelectedMonth}
+            monthLabel={monthLabel}
+            totalEmployees={employees.length}
+            theme={theme}
+            onToggleTheme={handleToggleTheme}
+          />
 
-        {/* Printable Official Sheet Header (shown only when printing full sheet) */}
-        <div className="hidden print-only text-center border-b-2 border-slate-900 pb-4 mb-4">
-          <div className="flex justify-between items-center text-xs text-right">
-            <div>
-              <p className="font-bold">جمهورية العراق</p>
-              <p>دائرة الشؤون المالية والحسابات</p>
-              <p>شعبة تدقيق الرواتب والأجور</p>
-            </div>
-            <div className="text-center">
-              <h1 className="text-lg font-black text-slate-900">
-                كشف رواتب ومستحقات الموظفين بالدينار العراقي (IQD)
-              </h1>
-              <p className="text-sm font-bold text-emerald-900 mt-1">
-                لشهر: {monthLabel}
-              </p>
-            </div>
-            <div className="text-left font-mono">
-              <p>التاريخ: {new Date().toLocaleDateString('ar-IQ')}</p>
-              <p>عدد الموظفين: {breakdowns.length}</p>
-            </div>
-          </div>
-        </div>
-
-        {/* 1. Summary Cards */}
-        <SummaryCards summary={summary} />
-
-        {/* Notification Feedback Notice */}
-        {notificationNotice && (
-          <div
-            role="status"
-            className={`no-print rounded-xl border p-3 flex items-center justify-between gap-3 text-xs ${
-              notificationNotice.type === 'success'
-                ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800/70 text-emerald-900 dark:text-emerald-200'
-                : notificationNotice.type === 'warning'
-                ? 'bg-red-50 dark:bg-red-950/60 border-red-200 dark:border-red-800/70 text-red-800 dark:text-red-200'
-                : 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
-            }`}
-          >
-            <div className="flex items-center gap-2">
-              {notificationNotice.type === 'warning' ? (
-                <BellOff className="w-4 h-4 shrink-0" />
-              ) : (
-                <BellRing className="w-4 h-4 shrink-0" />
-              )}
-              <span>{notificationNotice.message}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setNotificationNotice(null)}
-              className="p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer"
-              aria-label="إغلاق إشعار الحالة"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        )}
-
-        {/* Automatic Monthly PDF & Advance Career Alerts Due Banner */}
-        {isMonthlyReportDue && (
-          <div className="no-print rounded-xl border border-emerald-300 dark:border-emerald-800/70 bg-emerald-50/90 dark:bg-emerald-950/35 p-3.5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5">
-              <div className="w-8 h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0 mt-0.5">
-                <Mail className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 className="text-xs font-extrabold text-emerald-950 dark:text-emerald-200">
-                  التلخيص الشهري التلقائي جاهز للإرسال ({monthLabel})
-                </h3>
-                <p className="text-[11px] text-emerald-800 dark:text-emerald-300 mt-0.5">
-                  حلّ موعد إرسال ملخص الرواتب الشهري بصيغة PDF إلى{' '}
-                  <strong dir="ltr">{deliveryPrefs.recipientEmail}</strong>
-                  {careerAlertEmployees.length > 0
-                    ? ` مع ${careerAlertEmployees.length} تنبيهات مسبقة للاستحقاقات الوظيفية.`
-                    : '.'}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => openDeliveryModal('email', true)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-colors cursor-pointer"
+          <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-5 space-y-5">
+            {/* Auth Notice Banner (shown when popup closed/blocked outside export modal) */}
+            {authNotice && !isExportModalOpen && (
+              <div
+                className={`no-print rounded-xl border p-3 flex items-center justify-between gap-3 text-xs ${
+                  authNotice.type === 'error'
+                    ? 'bg-red-50 dark:bg-red-950/60 border-red-200 dark:border-red-800/70 text-red-800 dark:text-red-200'
+                    : 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800/70 text-amber-900 dark:text-amber-200'
+                }`}
               >
-                <Send className="w-3.5 h-3.5" />
-                <span>تأكيد إرسال التقرير PDF</span>
-              </button>
-              {deliveryPrefs.whatsappEnabled &&
-                normalizeWhatsAppNumber(deliveryPrefs.whatsappNumber) && (
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{authNotice.message}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAuthNotice(null)}
+                  className="p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                  aria-label="إغلاق التنبيه"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            {/* Notification Feedback Notice */}
+            {notificationNotice && (
+              <div
+                role="status"
+                className={`no-print rounded-xl border p-3 flex items-center justify-between gap-3 text-xs ${
+                  notificationNotice.type === 'success'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800/70 text-emerald-900 dark:text-emerald-200'
+                    : notificationNotice.type === 'warning'
+                    ? 'bg-red-50 dark:bg-red-950/60 border-red-200 dark:border-red-800/70 text-red-800 dark:text-red-200'
+                    : 'bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  {notificationNotice.type === 'warning' ? (
+                    <BellOff className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <BellRing className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{notificationNotice.message}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setNotificationNotice(null)}
+                  className="p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                  aria-label="إغلاق إشعار الحالة"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            {/* Automated Dispatch Status Notice */}
+            {autoDispatchNotice && (
+              <div
+                role="status"
+                className={`no-print rounded-xl border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+                  autoDispatchNotice.type === 'success'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800/70 text-emerald-900 dark:text-emerald-200'
+                    : 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800/70 text-amber-900 dark:text-amber-200'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span className="font-semibold">{autoDispatchNotice.message}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => openDeliveryModal('whatsapp', false)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-green-600 hover:bg-green-700 text-white shadow-xs transition-colors cursor-pointer"
+                    onClick={() => openDeliveryModal('logs', false)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-900 border border-emerald-300 dark:border-emerald-800 text-[11px] font-bold hover:bg-white cursor-pointer"
                   >
-                    <MessageCircle className="w-3.5 h-3.5" />
-                    <span>فتح واتساب</span>
+                    <History className="w-3.5 h-3.5" />
+                    <span>عرض سجل الإرسال</span>
                   </button>
-                )}
-            </div>
-          </div>
-        )}
-
-        {/* Red Pre-Alert Banner for Upcoming Increments & Promotions */}
-        {careerAlertEmployees.length > 0 && (
-          <div
-            id="career-alerts-banner"
-            className="no-print rounded-xl border border-red-300 dark:border-red-800/70 bg-red-50/90 dark:bg-red-950/35 p-3.5 shadow-xs"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-              <div className="flex items-center gap-2 text-red-900 dark:text-red-200">
-                <div className="w-7 h-7 rounded-lg bg-red-600 text-white flex items-center justify-center shrink-0">
-                  <Bell className="w-4 h-4" />
+                  <button
+                    type="button"
+                    onClick={() => setAutoDispatchNotice(null)}
+                    className="p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                    aria-label="إغلاق إشعار الإرسال التلقائي"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
+              </div>
+            )}
+
+            {/* Pending Automated Gmail Reconnect Banner (when authorized & items due but Gmail session ended) */}
+            {deliveryPrefs.autoDispatchAuthorized &&
+              pendingAutoPlan.totalPendingEmailCount > 0 &&
+              !token && (
+                <div className="no-print rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/85 dark:bg-amber-950/35 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <div className="w-8 h-8 rounded-lg bg-amber-600 text-white flex items-center justify-center shrink-0 mt-0.5">
+                      <Zap className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-xs font-extrabold text-amber-950 dark:text-amber-200">
+                        يوجد {pendingAutoPlan.totalPendingEmailCount} تقارير / تنبيهات جاهزة للإرسال التلقائي عبر Gmail
+                      </h3>
+                      <p className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5">
+                        اضغط لربط جلسة Google وسيقوم النظام فوراً بإرسال جميع الرسائل المستحقة للشخص المعني والإدارة تلقائياً.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleLogin}
+                    disabled={isLoggingIn}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{isLoggingIn ? 'جاري الاتصال...' : 'ربط Google وإرسال المعلق تلقائياً'}</span>
+                  </button>
+                </div>
+              )}
+
+            {/* Manual Monthly PDF Dispatch Banner (shown only when hands-free auto-dispatch is not yet enabled) */}
+            {isMonthlyReportDue && (
+              <div className="no-print rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/80 dark:bg-emerald-950/35 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <div className="w-8 h-8 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0 mt-0.5">
+                    <Mail className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-xs font-extrabold text-emerald-950 dark:text-emerald-200">
+                      التلخيص الشهري التلقائي جاهز للإرسال ({monthLabel})
+                    </h3>
+                    <p className="text-[11px] text-emerald-800 dark:text-emerald-300 mt-0.5">
+                      حلّ موعد إرسال ملخص الرواتب الشهري بصيغة PDF إلى{' '}
+                      <strong dir="ltr">{deliveryPrefs.recipientEmail}</strong>
+                      {careerAlertEmployees.length > 0
+                        ? ` مع ${careerAlertEmployees.length} تنبيهات مسبقة للاستحقاقات الوظيفية.`
+                        : '.'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => openDeliveryModal('email', true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>تأكيد إرسال التقرير PDF</span>
+                  </button>
+                  {deliveryPrefs.whatsappEnabled &&
+                    normalizeWhatsAppNumber(deliveryPrefs.whatsappNumber) && (
+                      <button
+                        type="button"
+                        onClick={() => openDeliveryModal('whatsapp', false)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-green-600 hover:bg-green-700 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        <span>فتح واتساب</span>
+                      </button>
+                    )}
+                </div>
+              </div>
+            )}
+
+            {/* Printable Official Sheet Header (shown only when printing full sheet) */}
+            <div className="hidden print-only text-center border-b-2 border-slate-900 pb-4 mb-4">
+              <div className="flex justify-between items-center text-xs text-right">
                 <div>
-                  <h3 className="text-xs font-extrabold text-red-950 dark:text-red-200">
-                    تنبيه مسبق: استحقاق علاوات وترفيعات قادمة ({careerAlertEmployees.length} موظف)
-                  </h3>
-                  <p className="text-[11px] text-red-700 dark:text-red-300">
-                    تنبيه تلقائي للموظفين المتبقي على علاوتهم أو ترفيعهم{' '}
-                    {formatArabicMonthsLabel(deliveryPrefs.advanceAlertMonths)} فأقل
-                    {customAlertEmployeeCount > 0 ? ' (أو حسب المدة المخصصة لكل موظف)' : ''} بعد احتساب قِدَم كتب الشكر
+                  <p className="font-bold">جمهورية العراق</p>
+                  <p>دائرة الشؤون المالية والحسابات</p>
+                  <p>شعبة تدقيق الرواتب والأجور</p>
+                </div>
+                <div className="text-center">
+                  <h1 className="text-lg font-black text-slate-900">
+                    كشف رواتب ومستحقات الموظفين بالدينار العراقي (IQD)
+                  </h1>
+                  <p className="text-sm font-bold text-emerald-900 mt-1">
+                    لشهر: {monthLabel}
                   </p>
                 </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsAppSettingsOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 border border-red-200 dark:border-red-800/70 hover:bg-red-100/70 dark:hover:bg-red-950/70 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                  <span>تخصيص مدة التنبيه</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => openDeliveryModal('email', false)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 border border-red-200 dark:border-red-800/70 hover:bg-red-100/70 dark:hover:bg-red-950/70 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <Mail className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
-                  <span>إرسال بالبريد / واتساب</span>
-                </button>
-
-                {notificationPermission === 'granted' && notificationsEnabled ? (
-                  <button
-                    type="button"
-                    onClick={handleSendNotificationNow}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white dark:bg-slate-900 text-red-800 dark:text-red-200 border border-red-200 dark:border-red-800/70 hover:bg-red-100/70 dark:hover:bg-red-950/70 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <BellRing className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                    <span>إرسال إشعار متصفح الآن</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={handleSendNotificationNow}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-700 text-white shadow-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <Bell className="w-3.5 h-3.5" />
-                    <span>
-                      {notificationPermission === 'denied'
-                        ? 'إشعارات المتصفح محظورة'
-                        : 'تفعيل إشعارات المتصفح عند فتح التطبيق'}
-                    </span>
-                  </button>
-                )}
+                <div className="text-left font-mono">
+                  <p>التاريخ: {new Date().toLocaleDateString('ar-IQ')}</p>
+                  <p>عدد الموظفين: {breakdowns.length}</p>
+                </div>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
-              {careerAlertEmployees.map((b) => {
-                const { nextIncrement, nextPromotion, totalThanksCreditMonths } = b.careerProgression;
-                return (
-                  <button
-                    key={b.id}
-                    type="button"
-                    onClick={() => handleEditEmployee(b.employee)}
-                    className="text-right bg-white dark:bg-slate-900 hover:bg-red-50/60 dark:hover:bg-red-950/50 border border-red-200 dark:border-red-800/60 rounded-lg p-2.5 transition-colors cursor-pointer flex flex-col gap-1"
+            {/* Section 1: Overview (KPI Cards + Allocation Bar + Compact Alert Strip + Employee Table) */}
+            {activeSection === 'overview' && (
+              <>
+                <SummaryCards summary={summary} />
+
+                {/* Compact Pre-Alert Strip (keeps Employee Table immediately scannable) */}
+                {careerAlertEmployees.length > 0 && (
+                  <div
+                    id="career-alerts-banner"
+                    className="no-print rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50/70 dark:bg-red-950/30 px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-xs text-slate-900 dark:text-slate-100 truncate">
-                        {b.employee.name}
-                      </span>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {b.careerProgression.addedService.hasAddedService && (
-                          <span className="text-[10px] font-bold text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/70 border border-teal-200 dark:border-teal-800/70 px-1.5 py-0.5 rounded-sm">
-                            خدمة: {b.careerProgression.addedService.formattedDuration}
-                          </span>
-                        )}
-                        {b.careerProgression.isCustomAlertThreshold &&
-                          b.careerProgression.alertThresholdMonths && (
-                            <span className="text-[10px] font-bold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/70 border border-amber-200 dark:border-amber-800/70 px-1.5 py-0.5 rounded-sm">
-                              تنبيه: {formatArabicMonthsLabel(b.careerProgression.alertThresholdMonths)}
+                    <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-lg bg-red-600 text-white flex items-center justify-center shrink-0">
+                        <Bell className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-extrabold text-red-950 dark:text-red-200">
+                          استحقاقات وظيفية قريبة ({careerAlertEmployees.length} موظف خلال{' '}
+                          {formatArabicMonthsLabel(deliveryPrefs.advanceAlertMonths)})
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-red-800 dark:text-red-300 mt-0.5">
+                          {careerAlertEmployees.slice(0, 4).map((b, idx) => (
+                            <React.Fragment key={b.id}>
+                              {idx > 0 && <span aria-hidden="true">·</span>}
+                              <button
+                                type="button"
+                                onClick={() => handleEditEmployee(b.employee)}
+                                className="font-semibold hover:underline cursor-pointer"
+                              >
+                                {b.employee.name}
+                              </button>
+                            </React.Fragment>
+                          ))}
+                          {careerAlertEmployees.length > 4 && (
+                            <span className="text-red-700 dark:text-red-400">
+                              +{careerAlertEmployees.length - 4} آخرين
                             </span>
                           )}
-                        {totalThanksCreditMonths > 0 && (
-                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/70 border border-emerald-200 dark:border-emerald-800/70 px-1.5 py-0.5 rounded-sm">
-                            <Award className="w-3 h-3" />
-                            قدم {totalThanksCreditMonths} شهر
-                          </span>
-                        )}
+                        </div>
                       </div>
                     </div>
 
-                    <div className="space-y-0.5 text-[11px]">
-                      {nextIncrement.isAlert && (
-                        <div className="flex items-center justify-between text-red-700 dark:text-red-400 font-bold">
-                          <span className="flex items-center gap-1">
-                            <Calendar className="w-3 h-3 shrink-0" />
-                            <span>العلاوة ({nextIncrement.dueDate}):</span>
-                          </span>
-                          <span>{nextIncrement.statusLabel}</span>
-                        </div>
-                      )}
-                      {nextPromotion.isAlert && (
-                        <div className="flex items-center justify-between text-red-800 dark:text-red-300 font-bold">
-                          <span className="flex items-center gap-1">
-                            <Calendar className="w-3 h-3 shrink-0" />
-                            <span>الترفيع ({nextPromotion.dueDate}):</span>
-                          </span>
-                          <span>{nextPromotion.statusLabel}</span>
-                        </div>
-                      )}
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setActiveSection('progression')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-700 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <span>تفاصيل العلاوات والترفيع</span>
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => openDeliveryModal('email', false)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Mail className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
+                        <span>إرسال بالبريد / واتساب</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setIsAppSettingsOpen(true)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                        <span>تخصيص التنبيه</span>
+                      </button>
                     </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
+                  </div>
+                )}
 
-        {/* 2. Employee Table */}
-        <EmployeeTable
-          breakdowns={breakdowns}
-          onEditEmployee={handleEditEmployee}
-          onDeleteEmployee={handleDeleteEmployeePrompt}
-          onViewPayslip={handleViewPayslip}
-        />
+                <EmployeeTable
+                  breakdowns={breakdowns}
+                  onEditEmployee={handleEditEmployee}
+                  onDeleteEmployee={handleDeleteEmployeePrompt}
+                  onViewPayslip={handleViewPayslip}
+                />
 
-        {/* Printable Signatures block for full sheet print */}
-        <div className="hidden print-only pt-8 mt-6 border-t border-slate-400">
-          <div className="grid grid-cols-4 gap-4 text-center text-xs font-bold text-slate-800">
-            <div>
-              <p className="mb-10">منظم الكشف (المحاسب المسؤول)</p>
-              <p className="border-t border-slate-600 pt-1">التوقيع والاسم</p>
+                {/* Printable Signatures block for full sheet print */}
+                <div className="hidden print-only pt-8 mt-6 border-t border-slate-400">
+                  <div className="grid grid-cols-4 gap-4 text-center text-xs font-bold text-slate-800">
+                    <div>
+                      <p className="mb-10">منظم الكشف (المحاسب المسؤول)</p>
+                      <p className="border-t border-slate-600 pt-1">التوقيع والاسم</p>
+                    </div>
+                    <div>
+                      <p className="mb-10">مدقق الحسابات</p>
+                      <p className="border-t border-slate-600 pt-1">التوقيع والاسم</p>
+                    </div>
+                    <div>
+                      <p className="mb-10">مدير قسم الشؤون المالية</p>
+                      <p className="border-t border-slate-600 pt-1">التوقيع والاسم</p>
+                    </div>
+                    <div>
+                      <p className="mb-10">مصادقة المدير العام / الإدارة العليا</p>
+                      <p className="border-t border-slate-600 pt-1">التوقيع والختم</p>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* Section 2: Career Progression & Increments */}
+            {activeSection === 'progression' && (
+              <ProgressionWorkspace
+                breakdowns={breakdowns}
+                defaultAlertMonths={deliveryPrefs.advanceAlertMonths}
+                onEditEmployee={handleEditEmployee}
+                onSaveEmployee={handleSaveEmployee}
+                onViewPayslip={handleViewPayslip}
+                onOpenAppSettings={() => setIsAppSettingsOpen(true)}
+              />
+            )}
+
+            {/* Section 3: Interactive Iraqi Salary Scale Explorer */}
+            {activeSection === 'scale' && (
+              <ScaleWorkspace onAddWithGradeStage={handleAddWithGradeStage} />
+            )}
+
+            {/* Section 4: Reports, Exports & Automated Dispatch */}
+            {activeSection === 'reports' && (
+              <ReportsWorkspace
+                user={user}
+                token={token}
+                monthLabel={monthLabel}
+                totalEmployees={employees.length}
+                careerAlertCount={careerAlertEmployees.length}
+                deliveryPrefs={deliveryPrefs}
+                isDeliveryConfigured={isDeliveryConfigured}
+                customAlertEmployeeCount={customAlertEmployeeCount}
+                concernedEmailCount={concernedEmailCount}
+                concernedWhatsAppCount={concernedWhatsAppCount}
+                onOpenExportModal={() => setIsExportModalOpen(true)}
+                onOpenDeliveryEmail={() => openDeliveryModal('email', false)}
+                onOpenDeliveryWhatsApp={() => openDeliveryModal('whatsapp', false)}
+                onOpenDeliveryLogs={() => openDeliveryModal('logs', false)}
+                onExportCSV={handleExportCSV}
+                onPrintAll={handlePrintAll}
+                onOpenAppSettings={() => setIsAppSettingsOpen(true)}
+              />
+            )}
+          </main>
+
+          {/* Clean Workspace Footer */}
+          <footer className="bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 py-3.5 text-xs text-slate-500 dark:text-slate-400 no-print mt-auto transition-colors duration-150">
+            <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2">
+              <p>
+                نظام حساب الرواتب بالدينار العراقي © {new Date().getFullYear()} · متوافق مع قانون رواتب موظفي الدولة رقم 22 لسنة 2008
+              </p>
+              <div className="flex items-center gap-2 text-slate-500 dark:text-slate-400 tabular-nums">
+                <span>{monthLabel}</span>
+                <span aria-hidden="true">·</span>
+                <span>{employees.length} موظف</span>
+              </div>
             </div>
-            <div>
-              <p className="mb-10">مدقق الحسابات</p>
-              <p className="border-t border-slate-600 pt-1">التوقيع والاسم</p>
-            </div>
-            <div>
-              <p className="mb-10">مدير قسم الشؤون المالية</p>
-              <p className="border-t border-slate-600 pt-1">التوقيع والاسم</p>
-            </div>
-            <div>
-              <p className="mb-10">مصادقة المدير العام / الإدارة العليا</p>
-              <p className="border-t border-slate-600 pt-1">التوقيع والختم</p>
-            </div>
-          </div>
+          </footer>
         </div>
-      </main>
-
-      {/* Footer */}
-      <footer className="bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 py-4 text-center text-xs text-slate-500 dark:text-slate-400 no-print mt-auto transition-colors duration-150">
-        <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
-          <p>
-            نظام حساب الرواتب بالدينار العراقي © {new Date().getFullYear()} - متوافق مع قانون رواتب موظفي الدولة رقم 22 لسنة 2008 وتعديلاته
-          </p>
-          <div className="flex items-center gap-3 text-slate-600 dark:text-slate-300">
-            <span>مزامنة مباشرة مع Google Sheets</span>
-            <span>•</span>
-            <span>تفقيط العملة بالدينار العراقي</span>
-          </div>
-        </div>
-      </footer>
       </div>
 
       {/* Modals */}
       <EmployeeModal
         isOpen={isEmployeeModalOpen}
-        onClose={() => setIsEmployeeModalOpen(false)}
+        onClose={() => {
+          setIsEmployeeModalOpen(false);
+          setPrefillGradeStage(null);
+        }}
         onSave={handleSaveEmployee}
         initialEmployee={editingEmployee}
+        prefillGradeStage={prefillGradeStage}
         defaultAlertMonths={deliveryPrefs.advanceAlertMonths}
       />
 
@@ -933,6 +1462,12 @@ export default function App() {
         summary={summary}
         monthLabel={monthLabel}
         selectedMonth={selectedMonth}
+        onTriggerAutoDispatchNow={runAutoDispatchCycle}
+        isAutoDispatching={isAutoDispatching}
+        onEditEmployee={(emp) => {
+          setIsDeliveryModalOpen(false);
+          handleEditEmployee(emp);
+        }}
       />
 
       <AppSettingsModal
@@ -948,11 +1483,6 @@ export default function App() {
         employees={employees}
         onChangeEmployeeAlertMonths={handleUpdateEmployeeAlertMonths}
         onResetAllEmployeeAlertMonths={handleResetAllEmployeeAlertMonths}
-      />
-
-      <IraqiSalaryScaleGuide
-        isOpen={isScaleGuideOpen}
-        onClose={() => setIsScaleGuideOpen(false)}
       />
 
       <DeleteConfirmModal
