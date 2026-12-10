@@ -41,7 +41,7 @@ import {
   formatArabicMonthsLabel,
 } from './utils/salary';
 import { exportToCSV } from './services/googleSheets';
-import { initAuth, googleSignIn, logout } from './services/firebaseAuth';
+import { initAuth, googleSignIn, logout, getFirebaseIdToken } from './services/firebaseAuth';
 
 // Components
 import { Sidebar, AppSection } from './components/Sidebar';
@@ -765,11 +765,26 @@ export default function App() {
       // 2) Automated Webhook dispatches (WhatsApp Business / Make / n8n / External)
       if (canSendWebhookNow) {
         const nowIso = new Date().toISOString();
+        const webhookIdToken = currentPrefs.webhookSendFirebaseToken
+          ? await getFirebaseIdToken()
+          : null;
 
+        if (currentPrefs.webhookSendFirebaseToken && !webhookIdToken) {
+          failedCount++;
+          nextPrefs.dispatchLogs = appendDispatchLog(nextPrefs.dispatchLogs, {
+            kind: 'monthly_admin_summary',
+            channel: 'webhook',
+            recipientName: 'خادم Webhook الخاص',
+            recipientTarget: currentPrefs.webhookUrl,
+            status: 'failed',
+            summary: 'تم إيقاف الإرسال: يرجى تسجيل الدخول بحساب Google لإرفاق Firebase ID Token.',
+          });
+        } else {
         if (plan.adminMonthlyWebhookDue) {
           try {
             await dispatchAutomatedWebhook({
               webhookUrl: currentPrefs.webhookUrl,
+              firebaseIdToken: webhookIdToken,
               payload: buildMonthlyAdminWebhookPayload({
                 summary,
                 breakdowns,
@@ -810,6 +825,7 @@ export default function App() {
           try {
             await dispatchAutomatedWebhook({
               webhookUrl: currentPrefs.webhookUrl,
+              firebaseIdToken: webhookIdToken,
               payload: {
                 event: 'monthly_payroll_report',
                 triggeredAt: nowIso,
@@ -866,6 +882,7 @@ export default function App() {
           try {
             await dispatchAutomatedWebhook({
               webhookUrl: currentPrefs.webhookUrl,
+              firebaseIdToken: webhookIdToken,
               payload: buildEmployeeCareerWebhookPayload(item),
             });
             nextPrefs.sentCareerAlertKeys[`wh:${empKey}`] = nowIso;
@@ -889,6 +906,7 @@ export default function App() {
               summary: err?.message || 'فشل إرسال تنبيه الاستحقاق عبر Webhook',
             });
           }
+        }
         }
       }
 

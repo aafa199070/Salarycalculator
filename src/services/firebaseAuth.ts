@@ -137,6 +137,20 @@ export const getAccessToken = async (): Promise<string | null> => {
 };
 
 /**
+ * Retrieve a fresh Firebase ID token for the currently signed-in user.
+ * Never persisted to localStorage or sessionStorage.
+ */
+export const getFirebaseIdToken = async (forceRefresh = false): Promise<string | null> => {
+  const currentUser = auth.currentUser;
+  if (!currentUser) return null;
+  try {
+    return await currentUser.getIdToken(forceRefresh);
+  } catch {
+    return null;
+  }
+};
+
+/**
  * Log out and clear memory cache
  */
 export const logout = async (): Promise<void> => {

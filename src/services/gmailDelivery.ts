@@ -455,18 +455,33 @@ export interface AutomatedWebhookPayload {
 export async function dispatchAutomatedWebhook(params: {
   webhookUrl: string;
   payload: AutomatedWebhookPayload;
+  firebaseIdToken?: string | null;
 }): Promise<{ ok: boolean; status: number }> {
-  const { webhookUrl, payload } = params;
+  const { webhookUrl, payload, firebaseIdToken } = params;
   const trimmed = webhookUrl.trim();
   if (!isValidWebhookUrl(trimmed)) {
     throw new Error('رابط Webhook غير صالح. يجب أن يبدأ بـ https:// أو http://');
   }
 
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+
+  if (firebaseIdToken) {
+    const parsed = new URL(trimmed);
+    const isLocalhost =
+      parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+    if (parsed.protocol !== 'https:' && !isLocalhost) {
+      throw new Error(
+        'لأسباب أمنية، لا يمكن إرسال رمز تحقق Firebase إلا إلى رابط مشفّر (https://) أو localhost.'
+      );
+    }
+    headers['Authorization'] = `Bearer ${firebaseIdToken}`;
+  }
+
   const response = await fetch(trimmed, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
+    headers,
     body: JSON.stringify(payload),
   });
 

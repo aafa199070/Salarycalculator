@@ -45,6 +45,7 @@ import {
 } from '../utils/deliveryAlerts';
 import { downloadPdfBlob, generatePayrollSummaryPdf } from '../services/payrollPdf';
 import { dispatchAutomatedWebhook, sendPayrollSummaryEmail } from '../services/gmailDelivery';
+import { getFirebaseIdToken } from '../services/firebaseAuth';
 
 interface DeliverySettingsModalProps {
   isOpen: boolean;
@@ -101,6 +102,8 @@ export const DeliverySettingsModal: React.FC<DeliverySettingsModalProps> = ({
   onEditEmployee,
 }) => {
   const [activeTab, setActiveTab] = useState<'email' | 'whatsapp' | 'logs'>(initialTab);
+  const [copiedIdToken, setCopiedIdToken] = useState(false);
+  const [isCopyingIdToken, setIsCopyingIdToken] = useState(false);
   const [isConfirmingSend, setIsConfirmingSend] = useState(false);
   const [isConfirmingAutomation, setIsConfirmingAutomation] = useState(false);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
@@ -357,8 +360,18 @@ export const DeliverySettingsModal: React.FC<DeliverySettingsModalProps> = ({
     }
     setIsTestingWebhook(true);
     try {
+      let firebaseIdToken: string | null = null;
+      if (preferences.webhookSendFirebaseToken) {
+        firebaseIdToken = await getFirebaseIdToken();
+        if (!firebaseIdToken) {
+          throw new Error(
+            'يرجى تسجيل الدخول بحساب Google أولاً لإرفاق رمز تحقق Firebase ID Token مع طلب Webhook.'
+          );
+        }
+      }
       await dispatchAutomatedWebhook({
         webhookUrl: preferences.webhookUrl,
+        firebaseIdToken,
         payload: {
           event: 'webhook_test',
           triggeredAt: new Date().toISOString(),
@@ -1171,6 +1184,82 @@ export const DeliverySettingsModal: React.FC<DeliverySettingsModalProps> = ({
                   />
                   <span>تفعيل الإرسال التلقائي عبر Webhook عند حلول التقارير أو التنبيهات</span>
                 </label>
+
+                {/* Private Server Firebase ID Token Option */}
+                <div className="pt-2.5 border-t border-slate-200/80 dark:border-slate-700/80 space-y-2">
+                  <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(preferences.webhookSendFirebaseToken)}
+                      onChange={(e) =>
+                        onUpdatePreferences({
+                          ...preferences,
+                          webhookSendFirebaseToken: e.target.checked,
+                        })
+                      }
+                      className="w-4 h-4 mt-0.5 accent-emerald-600 rounded cursor-pointer shrink-0"
+                    />
+                    <span className="leading-relaxed">
+                      <strong>إرفاق Firebase ID Token تلقائياً</strong> للخادم الخاص (يُرسل في ترويسة{' '}
+                      <code dir="ltr" className="text-[11px] font-mono bg-slate-200/70 dark:bg-slate-700 px-1 py-0.5 rounded">
+                        Authorization: Bearer
+                      </code>{' '}
+                      عبر HTTPS أو localhost فقط)
+                    </span>
+                  </label>
+
+                  {preferences.webhookSendFirebaseToken && (
+                    <div className="mr-6 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 p-2.5 text-[11px]">
+                      {user ? (
+                        <>
+                          <span className="text-emerald-800 dark:text-emerald-300 font-semibold">
+                            سيتم تجديد الرمز وإرفاقه تلقائياً مع كل طلب لخادمك.
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isCopyingIdToken}
+                            onClick={async () => {
+                              setErrorMessage(null);
+                              setIsCopyingIdToken(true);
+                              try {
+                                const freshToken = await getFirebaseIdToken(true);
+                                if (!freshToken) {
+                                  setErrorMessage('تعذر استخراج Firebase ID Token. يرجى إعادة تسجيل الدخول.');
+                                  return;
+                                }
+                                await navigator.clipboard.writeText(freshToken);
+                                setCopiedIdToken(true);
+                                setTimeout(() => setCopiedIdToken(false), 2500);
+                              } catch {
+                                setErrorMessage('تعذر النسخ إلى الحافظة. تأكد من منح صلاحية النسخ للمتصفح.');
+                              } finally {
+                                setIsCopyingIdToken(false);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+                          >
+                            {copiedIdToken ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                                <span>تم نسخ الرمز المؤقت</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                <span>{isCopyingIdToken ? 'جاري التوليد...' : 'نسخ رمز مؤقت للاختبار'}</span>
+                              </>
+                            )}
+                          </button>
+                        </>
+                      ) : (
+                        <span className="text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>يجب ربط حساب Google أولاً ليتمكن التطبيق من توليد وإرفاق رمز التحقق.</span>
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Per-Employee Concerned WhatsApp Cards */}

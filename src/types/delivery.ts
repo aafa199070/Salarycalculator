@@ -44,6 +44,7 @@ export interface DeliveryPreferences {
   // Optional automated Webhook bridge (Make / n8n / Zapier / Google Apps Script / WhatsApp Gateway)
   webhookEnabled: boolean;
   webhookUrl: string;
+  webhookSendFirebaseToken: boolean;
 
   // Dispatch audit trail
   dispatchLogs: AutoDispatchLogEntry[];
@@ -70,6 +71,7 @@ export const DEFAULT_DELIVERY_PREFERENCES: DeliveryPreferences = {
   sentEmployeeMonthlyKeys: {},
   webhookEnabled: false,
   webhookUrl: '',
+  webhookSendFirebaseToken: false,
   dispatchLogs: [],
   whatsappEnabled: false,
   whatsappNumber: '',
